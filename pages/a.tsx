@@ -14,6 +14,13 @@ import {
   sunoEmbedUrl,
 } from "../lib/link-album.mjs";
 import {
+  directAudioBroken,
+  markDirectAudioBroken,
+  shouldPrefetchDirectAudio,
+  silenceDirectAudio,
+  watchDirectAudio,
+} from "../lib/direct-audio.mjs";
+import {
   knownMediaDuration,
   remoteMp4Duration,
 } from "../lib/media-duration.mjs";
@@ -72,22 +79,29 @@ function unbind(media: HTMLMediaElement) {
 
 function elementFor(url: string): HTMLMediaElement {
   const existing = players.get(url);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    watchDirectAudio(existing);
+    return existing;
+  }
   const media = document.createElement(
     url.endsWith(".mp4") ? "video" : "audio"
   );
   media.preload = "auto";
   if (media instanceof HTMLVideoElement) media.playsInline = true;
   media.className = "pointer-events-none fixed h-px w-px opacity-0";
+  watchDirectAudio(media);
   document.body.appendChild(media);
   players.set(url, media);
   return media;
 }
 
 function prefetchUrl(url: string) {
+  if (!shouldPrefetchDirectAudio()) return;
   const media = elementFor(url);
   media.preload = "auto";
   if (media.src !== url) media.src = url;
+  if (media.error !== null) markDirectAudioBroken();
+  if (!shouldPrefetchDirectAudio()) return;
   armDuration(url);
 }
 
@@ -108,6 +122,7 @@ function chosenUrl(take: LinkTake): string {
 function releaseUrl(url: string) {
   const media = players.get(url);
   if (media === undefined) return;
+  silenceDirectAudio(media);
   unbind(media);
   media.pause();
   media.removeAttribute("src");
@@ -208,6 +223,7 @@ async function probeRendition(url: string): Promise<PlayableSample | null> {
 }
 
 async function refineTake(take: LinkTake, playingTakeId: () => string | null) {
+  if (!shouldPrefetchDirectAudio()) return;
   if (renditionChoice.has(take.id) || renditionPending.has(take.id)) return;
   renditionPending.add(take.id);
   try {
@@ -220,6 +236,7 @@ async function refineTake(take: LinkTake, playingTakeId: () => string | null) {
     const best = chooseSmallestPlayable(samples) as string | null;
     const next = best ?? take.url;
     renditionChoice.set(take.id, next);
+    if (!shouldPrefetchDirectAudio()) return;
     if (next !== take.url && playingTakeId() !== take.id) {
       releaseUrl(take.url);
       prefetchUrl(next);
@@ -281,7 +298,6 @@ export default function AlbumLinkPage() {
   const [volume, setVolume] = useState(1);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
   const usedFallback = useRef(false);
-  const directBroken = useRef(false);
   const playToken = useRef(0);
   const volumeRef = useRef(1);
   const albumRef = useRef<LinkAlbum | null>(null);
@@ -463,7 +479,7 @@ export default function AlbumLinkPage() {
         beginPlayback(other, take);
         return;
       }
-      directBroken.current = true;
+      markDirectAudioBroken();
       showEmbed(take);
     };
   }
@@ -478,6 +494,13 @@ export default function AlbumLinkPage() {
     media.preload = "auto";
     media.volume = volumeRef.current;
     if (media.src !== url) media.src = url;
+    // The prefetch 403 already happened. The error event will not fire again,
+    // so replay the handler instead of waiting on canplay.
+    if (media.error !== null) {
+      const notify = media.onerror;
+      if (typeof notify === "function") notify.call(media, new Event("error"));
+      return;
+    }
 
     function start() {
       if (playToken.current !== token) return;
@@ -534,7 +557,7 @@ export default function AlbumLinkPage() {
     usedFallback.current = false;
     mediaRef.current = null;
     setDuration(0);
-    if (directBroken.current) {
+    if (directAudioBroken()) {
       showEmbed(take);
       return;
     }
