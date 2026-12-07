@@ -11,6 +11,7 @@ import {
   parseScores,
   scoreFor,
   scoreStorageKey,
+  sunoEmbedUrl,
 } from "../lib/link-album.mjs";
 import {
   knownMediaDuration,
@@ -272,11 +273,15 @@ export default function AlbumLinkPage() {
   const [playing, setPlaying] = useState(false);
   const [waiting, setWaiting] = useState(false);
   const [failure, setFailure] = useState("");
+  // Suno no longer serves public direct audio files, so a take that cannot be
+  // streamed straight from the CDN plays through Suno's own embed player.
+  const [embedId, setEmbedId] = useState<string | null>(null);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(1);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
   const usedFallback = useRef(false);
+  const directBroken = useRef(false);
   const playToken = useRef(0);
   const volumeRef = useRef(1);
   const albumRef = useRef<LinkAlbum | null>(null);
@@ -458,9 +463,8 @@ export default function AlbumLinkPage() {
         beginPlayback(other, take);
         return;
       }
-      setPlaying(false);
-      setWaiting(false);
-      setFailure("This take did not play. It may be unavailable.");
+      directBroken.current = true;
+      showEmbed(take);
     };
   }
 
@@ -499,8 +503,28 @@ export default function AlbumLinkPage() {
     if (media.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) onCanPlay();
   }
 
+  function showEmbed(take: LinkTake) {
+    if (sunoEmbedUrl(take.id) === null) {
+      setPlaying(false);
+      setWaiting(false);
+      setFailure("This take did not play. It may be unavailable.");
+      return;
+    }
+    const media = mediaRef.current;
+    if (media !== null) {
+      unbind(media);
+      media.pause();
+    }
+    mediaRef.current = null;
+    setPlaying(false);
+    setWaiting(false);
+    setFailure("");
+    setEmbedId(take.id);
+  }
+
   function playTake(take: LinkTake, trackNumber: number) {
     setFailure("");
+    setEmbedId(null);
     setWaiting(true);
     setPlaying(false);
     setTime(0);
@@ -510,6 +534,10 @@ export default function AlbumLinkPage() {
     usedFallback.current = false;
     mediaRef.current = null;
     setDuration(0);
+    if (directBroken.current) {
+      showEmbed(take);
+      return;
+    }
     beginPlayback(chosenUrl(take), take);
   }
 
@@ -528,6 +556,7 @@ export default function AlbumLinkPage() {
   }
 
   function togglePlay() {
+    if (embedId !== null) return;
     const media = mediaRef.current;
     if (media === null || current === null) {
       const page = album;
@@ -600,7 +629,11 @@ export default function AlbumLinkPage() {
                 ratings stay in this browser.
               </p>
             </header>
-            <section className="grid min-w-0 gap-8 pb-24 lg:grid-cols-[minmax(0,21rem)_minmax(0,1fr)] lg:pb-0">
+            <section
+              className={`grid min-w-0 gap-8 lg:grid-cols-[minmax(0,21rem)_minmax(0,1fr)] ${
+                embedId === null ? "pb-24 lg:pb-0" : "pb-72"
+              }`}
+            >
               <div className="space-y-5">
                 <div>
                   <p className="text-xs uppercase tracking-widest text-muted">
@@ -689,6 +722,8 @@ export default function AlbumLinkPage() {
                       <span role="alert" className="text-amber-bright">
                         {failure}
                       </span>
+                    ) : embedId !== null ? (
+                      "Tap play in the Suno player below."
                     ) : waiting ? (
                       "Loading audio…"
                     ) : playing ? (
@@ -824,6 +859,28 @@ export default function AlbumLinkPage() {
                 </ol>
               </div>
             </section>
+            {embedId === null ? null : (
+              <div
+                data-testid="suno-embed"
+                className="fixed inset-x-0 bottom-0 z-50 border-t border-line bg-ink px-4 pb-3 pt-3"
+              >
+                <div className="mx-auto max-w-3xl">
+                  <p className="mb-2 text-xs text-muted">
+                    {currentTake === null
+                      ? "Suno player"
+                      : `${currentTake.track.title} · Take ${currentTake.take.letter}`}
+                    {" · plays through Suno's own player"}
+                  </p>
+                  <iframe
+                    key={embedId}
+                    title="Suno player"
+                    src={sunoEmbedUrl(embedId) ?? undefined}
+                    allow="autoplay"
+                    className="h-[200px] w-full rounded-lg border-0"
+                  />
+                </div>
+              </div>
+            )}
             {readyCount === 0 ? null : (
               <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-ink/95 px-4 py-2 lg:hidden">
                 <div className="mx-auto flex max-w-3xl items-center gap-3">
@@ -836,6 +893,8 @@ export default function AlbumLinkPage() {
                     <p className="text-xs text-muted">
                       {failure.length > 0
                         ? "Playback unavailable"
+                        : embedId !== null
+                        ? "Tap play in the Suno player"
                         : waiting
                         ? "Loading"
                         : `${formatClock(time)} / ${
